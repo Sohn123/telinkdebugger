@@ -9,13 +9,27 @@ serial_port = None
 
 FLASH_SECTOR_SIZE = 4096
 
+# SoC id register address (reg_soc_id in the firmware). Defined once here so
+# it isn't re-hardcoded in multiple read paths.
+SOC_ID_ADDR = 0x007E
+
 
 def readchar():
+    # The serial port is opened with a read timeout, so serial_port.read()
+    # returns b"" if the device goes silent; turn that into an exception so
+    # callers never spin forever (the firmware can't wedge, but a missing /
+    # crashed device otherwise would).
     while True:
         c = serial_port.read()
+        if c == b"":
+            raise TimeoutError("serial read timeout (no response from device)")
         if c == b"#":
             while c != b"\n":
                 c = serial_port.read()
+                if c == b"":
+                    raise TimeoutError(
+                        "serial read timeout (no response from device)"
+                    )
 
         if c not in [b"\n", b"\r", b" "]:
             return c
@@ -47,7 +61,11 @@ def send_control(cmd):
     """
     serial_port.write(cmd)
     while True:
-        c = readchar()
+        try:
+            c = readchar()
+        except TimeoutError:
+            print("ERROR: no response from device (timeout)", file=sys.stderr)
+            return False
         if c == b"S":
             return True
         if c == b"E":
@@ -81,6 +99,7 @@ def activate(count):
 
 
 def break_activate():
+    # P0#4: abort a running 'a' bombard loop.
     return send_control(b"k")
 
 
@@ -93,8 +112,8 @@ def reset_high():
 
 
 def read_socid():
-    # Read SoC id register 0x7e as a 16-bit little-endian word.
-    return read_word_from_target(0x007E)
+    # Read SoC id register as a 16-bit little-endian word.
+    return read_word_from_target(SOC_ID_ADDR)
 
 
 def run():
@@ -253,7 +272,7 @@ def dump_ram_main(args):
 
 def get_soc_id_main(args):
     connect()
-    b = read_word_from_target(0x007E)
+    b = read_socid()
     print("SOC ID: 0x%04x\n" % b)
 
 
@@ -362,22 +381,49 @@ def clk_div_main(args):
 
 def activate_main(args):
     # Explicit unlock race: hold reset low, then release + bombard CPU-stop.
+    # The firmware only answers S when the post-activate SoC id read is sane,
+    # so a floating/silent bus (0x0000/0xffff) is reported as failure, never
+    # as a bogus SOC ID.
     reset_low()
     ok = activate(args.count)
-    print("Activate (bombard x%d): %s" % (args.count, "sent" if ok else "ERROR"))
-    try:
-        socid = read_socid()
-        print("SOC ID after activate: 0x%04x" % socid)
-    except BaseException as e:
-        print("SOC ID read failed: %s" % e)
+    if not ok:
+        print(
+            "Activate x%d: no sane SoC id (bus floating or race lost). "
+            "Try the other addr_width, a bigger count, or slower tx_clock."
+            % args.count
+        )
+        return
+    socid = _try_read_socid()
+    if _socid_is_sane(socid):
+        print("Activate x%d OK: SOC ID 0x%04x" % (args.count, socid))
+    else:
+        shown = "----" if socid is None else "%04x" % socid
+        print(
+            "Activate x%d: core halted but SoC id read back unstable (0x%s)"
+            % (args.count, shown)
+        )
+
+
+def break_main(args):
+    ok = break_activate()
+    print("Break: %s" % ("OK" if ok else "ERROR"))
+
+
+def reset_main(args):
+    ok = reset_high() if args.state else reset_low()
+    print("Reset pin -> %d: %s" % (args.state, "OK" if ok else "ERROR"))
 
 
 def version_main(args):
-    # Firmware prints its settings as comments; echo the raw reply.
+    # Firmware prints its settings as comments; echo the raw reply. Bail out
+    # if the device goes silent rather than spinning forever.
     serial_port.write(b"v")
     line = b""
     while True:
         c = serial_port.read()
+        if c == b"":
+            print("ERROR: no response from device (timeout)", file=sys.stderr)
+            return
         line += c
         if c == b"\n":
             sys.stdout.write(line.decode("ascii", "replace"))
@@ -413,18 +459,34 @@ def probe_width_main(args):
         results[width] = (socid, sane)
         shown = "0x%04x" % socid if socid is not None else "no response"
         print("  width=%d -> SOC ID %s %s" % (width, shown, "[SANE]" if sane else ""))
+    # Leave the firmware in the width this command recommends, so its report
+    # matches the actual live setting.
     winners = [w for w, (_, sane) in results.items() if sane]
     if len(winners) == 1:
-        print("=> Use address width %d (set with: addr_width %d)" % (winners[0], winners[0]))
+        set_addr_width(winners[0])
+        print("=> Set address width to %d." % winners[0])
     elif len(winners) == 2:
-        print("=> Both widths read a sane id; prefer 2 (spec default). Re-check stability.")
+        set_addr_width(2)
+        print("=> Both widths read a sane id; set width 2 (spec default). "
+              "Re-check stability.")
     else:
-        print("=> Neither width gave a sane id. Check wiring/power, then try 'race'/'speed_search'.")
+        set_addr_width(2)
+        print("=> Neither width gave a sane id; left at default width 2. "
+              "Check wiring/power, then try 'activate'/'speed_search'.")
 
 
 def speed_search_main(args):
-    # P1#5: sweep target clk_div (0xb2) until SoC id reads sane.
+    # P1#5: sweep target clk_div (0xb2) until SoC id reads sane, then leave
+    # 0xb2 at a working value (median of the sane ones) rather than at the
+    # last swept value. If none work, restore the value read before the sweep.
     connect()
+
+    prior = None
+    try:
+        prior = read_byte_from_target(0xB2)
+    except BaseException:
+        pass
+
     print("Sweeping target clk_div 0xb2 from 0x%02x to 0x%02x..." % (args.start, args.end))
     found = []
     v = args.start
@@ -435,10 +497,20 @@ def speed_search_main(args):
             print("  clk_div=0x%02x -> SOC ID 0x%04x [SANE]" % (v, socid))
             found.append((v, socid))
         v += args.step
+
     if found:
-        print("=> Working clk_div values: %s" % ", ".join("0x%02x" % v for v, _ in found))
+        chosen = found[len(found) // 2][0]
+        set_clk_div(chosen)
+        print("=> Working clk_div values: %s" % ", ".join("0x%02x" % c for c, _ in found))
+        print("=> Set target clk_div 0xb2 = 0x%02x." % chosen)
     else:
-        print("=> No clk_div gave a sane id in that range. Try a slower tx_clock first.")
+        if prior is not None:
+            set_clk_div(prior)
+            print("=> No clk_div gave a sane id in that range; restored 0xb2 = "
+                  "0x%02x. Try a slower tx_clock first." % prior)
+        else:
+            print("=> No clk_div gave a sane id and the prior 0xb2 was "
+                  "unreadable; leaving it as-is. Try a slower tx_clock first.")
 
 
 def run_main(args):
@@ -530,6 +602,13 @@ def main():
     version_parser = subparsers.add_parser("version")
     version_parser.set_defaults(func=version_main)
 
+    break_parser = subparsers.add_parser("break")
+    break_parser.set_defaults(func=break_main)
+
+    reset_parser = subparsers.add_parser("reset")
+    reset_parser.set_defaults(func=reset_main)
+    reset_parser.add_argument("state", type=int, choices=(0, 1))
+
     probe_width_parser = subparsers.add_parser("probe_width")
     probe_width_parser.set_defaults(func=probe_width_main)
 
@@ -559,6 +638,7 @@ def main():
         serial.EIGHTBITS,
         serial.PARITY_NONE,
         serial.STOPBITS_ONE,
+        timeout=2.0,
     )
 
     args.func(args)

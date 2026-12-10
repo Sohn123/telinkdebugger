@@ -188,9 +188,16 @@ static uint8_t read_single_debug_byte(uint16_t address)
 static uint16_t read_single_debug_word(uint16_t address)
 {
     int v1 = read_first_debug_byte(address);
+    if (v1 < 0)
+    {
+        /* First byte timed out; don't wait a second full timeout for the
+         * next byte. g_rx_timed_out is already set by read_byte(). */
+        finish_reading_debug_bytes();
+        return 0xffff;
+    }
     int v2 = read_next_debug_byte();
     finish_reading_debug_bytes();
-    if (v1 < 0 || v2 < 0)
+    if (v2 < 0)
         return 0xffff;
     return v1 | (v2 << 8);
 }
@@ -278,14 +285,16 @@ static void init_cmd()
 {
     printf("# init\n");
 
-    /* Reset pulse, then halt with minimal post-release latency. The stock
-     * code slept 20 ms after releasing reset, which on a protected image is
-     * long enough for firmware to disable SWS; the halt below runs
-     * immediately instead. For a tight reset-release race against a
-     * protected chip, use the 'a' (activate) command rather than this. */
+    /* Reset pulse, then a short settle before halting. The stock code slept
+     * 20 ms after releasing reset; we use a few ms, enough for an ordinary
+     * unlocked chip to come out of reset cleanly (so normal connects aren't
+     * flaky) but far shorter than before. The tight zero-latency
+     * reset-release race against a PROTECTED image lives in the 'a'
+     * (activate) command, not here. */
     gpio_put(RST_PIN, false);
     sleep_ms(10);
     gpio_put(RST_PIN, true);
+    sleep_ms(5);
 
     g_rx_timed_out = false;
     halt_target();
@@ -442,9 +451,18 @@ int main(void)
 
             case 'A':
             {
-                /* P0#2: swire address width (2 or 3 bytes), runtime-switchable. */
+                /* P0#2: swire address width (2 or 3 bytes), runtime-switchable.
+                 * Reject anything else rather than silently coercing. */
                 int w = getchar();
-                g_addr_width = (w == '3') ? 3 : 2;
+                if (w == '2')
+                    g_addr_width = 2;
+                else if (w == '3')
+                    g_addr_width = 3;
+                else
+                {
+                    printf("E\n# bad addr width (want 2 or 3)\n");
+                    break;
+                }
                 printf("# addr_width = %d\nS\n", g_addr_width);
                 break;
             }
@@ -504,8 +522,24 @@ int main(void)
                     halt_target();
                     done++;
                 }
-                is_connected = true;
-                printf("# activate done: %u frames\nS\n", (unsigned)done);
+
+                /* Only claim success if the core actually halted: read the
+                 * SoC id and require a sane value. A floating/silent bus
+                 * reads back 0x0000 or 0xffff, which is NOT a connection. */
+                g_rx_timed_out = false;
+                uint16_t socid = read_single_debug_word(reg_soc_id);
+                if (!g_rx_timed_out && socid != 0x0000 && socid != 0xffff)
+                {
+                    is_connected = true;
+                    printf("# activate done: %u frames, socid = %04x\nS\n",
+                        (unsigned)done, socid);
+                }
+                else
+                {
+                    is_connected = false;
+                    printf("# activate done: %u frames, no sane socid (%04x)\nE\n",
+                        (unsigned)done, socid);
+                }
                 break;
             }
 
