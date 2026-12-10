@@ -40,6 +40,63 @@ def connect():
         raise BaseException("Connection failed")
 
 
+def send_control(cmd):
+    """Send a control command that replies with a bare S (ok) or E (error).
+
+    Comment lines (# ...) are skipped. Returns True on S, False on E.
+    """
+    serial_port.write(cmd)
+    while True:
+        c = readchar()
+        if c == b"S":
+            return True
+        if c == b"E":
+            return False
+
+
+def set_addr_width(width):
+    # P0#2: 2- or 3-byte swire address width.
+    assert width in (2, 3)
+    return send_control(b"A%d" % width)
+
+
+def set_tx_clock_khz(khz):
+    # P1#6: master TX bit clock, in kHz.
+    return send_control(b"C%04x" % khz)
+
+
+def set_rx_timeout_ms(ms):
+    # P0#3: per-byte RX timeout, in ms.
+    return send_control(b"T%04x" % ms)
+
+
+def set_clk_div(value):
+    # P1#5: write target clk_div register 0xb2 (needs a halted target).
+    return send_control(b"B%02x" % value)
+
+
+def activate(count):
+    # P0#4: release reset and bombard the CPU-stop frame <count> times.
+    return send_control(b"a%04x" % count)
+
+
+def break_activate():
+    return send_control(b"k")
+
+
+def reset_low():
+    return send_control(b"r0")
+
+
+def reset_high():
+    return send_control(b"r1")
+
+
+def read_socid():
+    # Read SoC id register 0x7e as a 16-bit little-endian word.
+    return read_word_from_target(0x007E)
+
+
 def run():
     serial_port.write(b"g")
 
@@ -282,6 +339,108 @@ def writeb_main(args):
     print("Writing 0x%02x to 0x%04x" % (args.value, args.address))
     write_byte_to_target(args.address, args.value)
 
+def addr_width_main(args):
+    ok = set_addr_width(args.width)
+    print("Address width set to %d bytes: %s" % (args.width, "OK" if ok else "ERROR"))
+
+
+def tx_clock_main(args):
+    ok = set_tx_clock_khz(args.khz)
+    print("Master TX clock set to %d kHz: %s" % (args.khz, "OK" if ok else "ERROR"))
+
+
+def rx_timeout_main(args):
+    ok = set_rx_timeout_ms(args.ms)
+    print("RX timeout set to %d ms: %s" % (args.ms, "OK" if ok else "ERROR"))
+
+
+def clk_div_main(args):
+    connect()
+    ok = set_clk_div(args.value)
+    print("Target clk_div (0xb2) set to 0x%02x: %s" % (args.value, "OK" if ok else "ERROR"))
+
+
+def activate_main(args):
+    # Explicit unlock race: hold reset low, then release + bombard CPU-stop.
+    reset_low()
+    ok = activate(args.count)
+    print("Activate (bombard x%d): %s" % (args.count, "sent" if ok else "ERROR"))
+    try:
+        socid = read_socid()
+        print("SOC ID after activate: 0x%04x" % socid)
+    except BaseException as e:
+        print("SOC ID read failed: %s" % e)
+
+
+def version_main(args):
+    # Firmware prints its settings as comments; echo the raw reply.
+    serial_port.write(b"v")
+    line = b""
+    while True:
+        c = serial_port.read()
+        line += c
+        if c == b"\n":
+            sys.stdout.write(line.decode("ascii", "replace"))
+            if line.strip() == b"S":
+                break
+            line = b""
+
+
+def _try_read_socid():
+    """Read the SoC id, returning None on a protocol error / timeout."""
+    try:
+        return read_socid()
+    except BaseException:
+        return None
+
+
+def _socid_is_sane(socid):
+    return socid is not None and socid not in (0x0000, 0xFFFF)
+
+
+def probe_width_main(args):
+    # P0#2 resolution: try both address widths, report which yields a sane id.
+    print("Probing swire address width (resolves 2- vs 3-byte for TLSR8251)...")
+    results = {}
+    for width in (2, 3):
+        set_addr_width(width)
+        try:
+            connect()
+            socid = _try_read_socid()
+        except BaseException:
+            socid = None
+        sane = _socid_is_sane(socid)
+        results[width] = (socid, sane)
+        shown = "0x%04x" % socid if socid is not None else "no response"
+        print("  width=%d -> SOC ID %s %s" % (width, shown, "[SANE]" if sane else ""))
+    winners = [w for w, (_, sane) in results.items() if sane]
+    if len(winners) == 1:
+        print("=> Use address width %d (set with: addr_width %d)" % (winners[0], winners[0]))
+    elif len(winners) == 2:
+        print("=> Both widths read a sane id; prefer 2 (spec default). Re-check stability.")
+    else:
+        print("=> Neither width gave a sane id. Check wiring/power, then try 'race'/'speed_search'.")
+
+
+def speed_search_main(args):
+    # P1#5: sweep target clk_div (0xb2) until SoC id reads sane.
+    connect()
+    print("Sweeping target clk_div 0xb2 from 0x%02x to 0x%02x..." % (args.start, args.end))
+    found = []
+    v = args.start
+    while v <= args.end:
+        set_clk_div(v)
+        socid = _try_read_socid()
+        if _socid_is_sane(socid):
+            print("  clk_div=0x%02x -> SOC ID 0x%04x [SANE]" % (v, socid))
+            found.append((v, socid))
+        v += args.step
+    if found:
+        print("=> Working clk_div values: %s" % ", ".join("0x%02x" % v for v, _ in found))
+    else:
+        print("=> No clk_div gave a sane id in that range. Try a slower tx_clock first.")
+
+
 def run_main(args):
     run()
 
@@ -345,6 +504,46 @@ def main():
 
     run_parser = subparsers.add_parser("run")
     run_parser.set_defaults(func=run_main)
+
+    addr_width_parser = subparsers.add_parser("addr_width")
+    addr_width_parser.set_defaults(func=addr_width_main)
+    addr_width_parser.add_argument("width", type=int, choices=(2, 3))
+
+    tx_clock_parser = subparsers.add_parser("tx_clock")
+    tx_clock_parser.set_defaults(func=tx_clock_main)
+    tx_clock_parser.add_argument("khz", type=lambda x: int(x, 0))
+
+    rx_timeout_parser = subparsers.add_parser("rx_timeout")
+    rx_timeout_parser.set_defaults(func=rx_timeout_main)
+    rx_timeout_parser.add_argument("ms", type=lambda x: int(x, 0))
+
+    clk_div_parser = subparsers.add_parser("clk_div")
+    clk_div_parser.set_defaults(func=clk_div_main)
+    clk_div_parser.add_argument("value", type=lambda x: int(x, 0))
+
+    activate_parser = subparsers.add_parser("activate")
+    activate_parser.set_defaults(func=activate_main)
+    activate_parser.add_argument(
+        "count", nargs="?", default=1000, type=lambda x: int(x, 0)
+    )
+
+    version_parser = subparsers.add_parser("version")
+    version_parser.set_defaults(func=version_main)
+
+    probe_width_parser = subparsers.add_parser("probe_width")
+    probe_width_parser.set_defaults(func=probe_width_main)
+
+    speed_search_parser = subparsers.add_parser("speed_search")
+    speed_search_parser.set_defaults(func=speed_search_main)
+    speed_search_parser.add_argument(
+        "start", nargs="?", default=0x02, type=lambda x: int(x, 0)
+    )
+    speed_search_parser.add_argument(
+        "end", nargs="?", default=0x7E, type=lambda x: int(x, 0)
+    )
+    speed_search_parser.add_argument(
+        "step", nargs="?", default=1, type=lambda x: int(x, 0)
+    )
 
     writeb_parser = subparsers.add_parser("writeb")
     writeb_parser.set_defaults(func=writeb_main)
