@@ -104,11 +104,25 @@ def break_activate():
 
 
 def reset_low():
+    # No RST pin on this lock: r0 powers the chip OFF (held in reset), and
+    # tri-states SWS so we don't back-power the dead rail.
     return send_control(b"r0")
 
 
 def reset_high():
+    # r1 powers the chip ON (out of reset).
     return send_control(b"r1")
+
+
+def set_pwr_dwell_ms(ms):
+    # Power-off dwell: how long the rail is held down so the shunt cap
+    # discharges below brown-out. Longer = more reliable reset, slower cycle.
+    return send_control(b"D%04x" % ms)
+
+
+def set_pwr_polarity(on_level):
+    # The GPIO level that POWERS the chip. 1 = low-side NMOS default.
+    return send_control(b"p%d" % (1 if on_level else 0))
 
 
 def read_socid():
@@ -380,7 +394,9 @@ def clk_div_main(args):
 
 
 def activate_main(args):
-    # Explicit unlock race: hold reset low, then release + bombard CPU-stop.
+    # Explicit unlock race: the firmware 'a' is self-contained now (it power-
+    # cycles the chip and bombards CPU-stop the instant the rail returns).
+    # reset_low() first just guarantees a known-off starting state.
     # The firmware only answers S when the post-activate SoC id read is sane,
     # so a floating/silent bus (0x0000/0xffff) is reported as failure, never
     # as a bogus SOC ID.
@@ -411,7 +427,19 @@ def break_main(args):
 
 def reset_main(args):
     ok = reset_high() if args.state else reset_low()
-    print("Reset pin -> %d: %s" % (args.state, "OK" if ok else "ERROR"))
+    print("Power -> %s: %s"
+          % ("ON" if args.state else "OFF", "OK" if ok else "ERROR"))
+
+
+def pwr_dwell_main(args):
+    ok = set_pwr_dwell_ms(args.ms)
+    print("Power-off dwell -> %d ms: %s" % (args.ms, "OK" if ok else "ERROR"))
+
+
+def pwr_polarity_main(args):
+    ok = set_pwr_polarity(args.on_level)
+    print("Power-on GPIO level -> %d: %s"
+          % (args.on_level, "OK" if ok else "ERROR"))
 
 
 def version_main(args):
@@ -608,6 +636,14 @@ def main():
     reset_parser = subparsers.add_parser("reset")
     reset_parser.set_defaults(func=reset_main)
     reset_parser.add_argument("state", type=int, choices=(0, 1))
+
+    pwr_dwell_parser = subparsers.add_parser("pwr_dwell")
+    pwr_dwell_parser.set_defaults(func=pwr_dwell_main)
+    pwr_dwell_parser.add_argument("ms", type=lambda x: int(x, 0))
+
+    pwr_polarity_parser = subparsers.add_parser("pwr_polarity")
+    pwr_polarity_parser.set_defaults(func=pwr_polarity_main)
+    pwr_polarity_parser.add_argument("on_level", type=int, choices=(0, 1))
 
     probe_width_parser = subparsers.add_parser("probe_width")
     probe_width_parser.set_defaults(func=probe_width_main)

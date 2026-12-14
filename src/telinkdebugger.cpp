@@ -14,8 +14,17 @@
 #include "sws.pio.h"
 #include "globals.h"
 
-#define SWS_PIN 2
-#define RST_PIN 3
+#define SWS_PIN 6
+/*
+ * The lock exposes no RESET pin, so what used to drive the chip's RST line
+ * now drives a low-side NMOS that switches the lock's GND. A power-cycle is
+ * the reset: the shunt cap makes the collapse/recovery repeatable, and it
+ * also wipes any SWS-disable a protected image may have done. Low-side NMOS
+ * is active-high by default (gate HIGH = GND connected = chip powered); the
+ * exact "on" level is a runtime setting (g_pwr_on_level, 'p' command) in
+ * case the transistor turns out to be wired the other way.
+ */
+#define PWR_PIN 7
 #define DBG_PIN 4
 #define LED_PIN PICO_DEFAULT_LED_PIN
 
@@ -54,6 +63,16 @@
 /* CPU halt: write reg_debug_runstate (0x602) = 0x05 (reg_debug_runstate). */
 #define SWS_CPU_STOP 0x05
 
+/*
+ * Reset-prep register. Telink's own tool (EVK_MCU_Reset, per the openocd RE)
+ * writes 0x643 <- 0x00 IMMEDIATELY before the 0x602 <- 0x05 halt; its exact
+ * meaning is unknown (reset/clock/analog control) but the two-write order is
+ * the authoritative halt sequence. Our old halt skipped it, which is the most
+ * likely reason the activate race never caught a running/protected core.
+ */
+#define reg_reset_prep REG_ADDR16(0x643)
+#define SWS_RESET_PREP 0x00
+
 static uint32_t input_buffer[BUFFER_SIZE_BITS / 8];
 static uint32_t output_buffer[BUFFER_SIZE_BITS / 8];
 
@@ -87,6 +106,60 @@ static uint32_t g_rx_timeout_us = 50000; /* 50 ms */
 
 /* Set by read_byte() when a read times out; checked by command handlers. */
 static bool g_rx_timed_out;
+
+/*
+ * Power-cycle-as-reset settings (no RST pin on this lock).
+ *
+ * g_pwr_on_level: the GPIO level on PWR_PIN that POWERS the chip. 1 for the
+ *   default low-side NMOS (gate high -> GND connected). Flip with 'p' if the
+ *   switch is high-side / inverted.
+ * g_pwr_off_ms: how long to hold power off so the shunt cap discharges below
+ *   brown-out. The cap makes this repeatable but needs a real dwell; tune
+ *   with 'D' if the chip doesn't actually reset (too short) or if you want
+ *   faster cycles (too long).
+ * g_pwr_on_settle_ms: quiet time after restoring power before a normal halt
+ *   (init 'i'). The activate race ('a') deliberately does NOT settle -- it
+ *   bombards the instant power returns.
+ */
+static int g_pwr_on_level = 1;
+static uint32_t g_pwr_off_ms = 50;
+static uint32_t g_pwr_on_settle_ms = 5;
+
+/*
+ * Drive the chip's power rail. On power-OFF we also tri-state SWS (and DBG):
+ * leaving the Pico's SWS pull-up enabled would inject current through the
+ * chip's ESD diodes into the now-floating rail and hold the shunt cap up,
+ * defeating the brown-out. High-Z while off; restore the pull-up on power-on
+ * (the PIO re-muxes SWS via pio_gpio_init on the next transaction).
+ */
+static void power_set(bool on)
+{
+    if (on)
+    {
+        gpio_set_pulls(SWS_PIN, true, false);
+        gpio_put(PWR_PIN, g_pwr_on_level ? 1 : 0);
+    }
+    else
+    {
+        gpio_put(PWR_PIN, g_pwr_on_level ? 0 : 1);
+
+        gpio_set_function(SWS_PIN, GPIO_FUNC_SIO);
+        gpio_set_dir(SWS_PIN, false);
+        gpio_set_pulls(SWS_PIN, false, false);
+
+        gpio_set_function(DBG_PIN, GPIO_FUNC_SIO);
+        gpio_set_dir(DBG_PIN, false);
+        gpio_set_pulls(DBG_PIN, false, false);
+    }
+}
+
+/* Power off for the configured dwell, then back on. The reset. */
+static void power_cycle()
+{
+    power_set(false);
+    sleep_ms(g_pwr_off_ms);
+    power_set(true);
+}
 
 static void write_nine_bit_byte(uint16_t byte)
 {
@@ -244,6 +317,8 @@ static void write_single_debug_quad(uint16_t address, uint32_t value)
 
 static void halt_target()
 {
+    /* EVK_MCU_Reset order: reset-prep 0x643<-0x00, THEN stop 0x602<-0x05. */
+    write_single_debug_byte(reg_reset_prep, SWS_RESET_PREP);
     write_single_debug_byte(reg_debug_runstate, SWS_CPU_STOP);
 }
 
@@ -258,8 +333,8 @@ static void banner()
         "# Telink debugger bridge (TLSR8251 support branch)\n"
         "# Commands:\n"
         "# i            verify connection to device\n"
-        "# rX           X=[0, 1] set status of reset pin\n"
-        "# g            take device out of reset\n"
+        "# rX           X=[0, 1] power the chip off/on (no RST pin; GND FET)\n"
+        "# g            power-cycle the chip (full dwell)\n"
         "# s            read device socid\n"
         "# RXXXXYYYY    read YYYY bytes from XXXX (values in hex)\n"
         "# WXXXXYYYY... write YYYY bytes to XXXX, folowed by hex pairs\n"
@@ -267,7 +342,10 @@ static void banner()
         "# CXXXX        set master TX clock to XXXX kHz hex (dflt 2710=10MHz)\n"
         "# TXXXX        set RX timeout to XXXX ms hex (dflt 0032=50ms)\n"
         "# BXX          write target clk_div reg 0xb2 = XX (after halt)\n"
-        "# aXXXX        activate race: release RST, bombard CPU-stop XXXX times\n"
+        "# aXXXX        activate race: power-cycle, bombard CPU-stop XXXX times\n"
+        "# qXXXX        read-probe race: power-cycle, bombard socid READS XXXX\n"
+        "# DXXXX        set power-off dwell to XXXX ms hex (cap discharge; dflt 0032)\n"
+        "# pX           X=[0,1] GPIO level that POWERS the chip (dflt 1 = NMOS on)\n"
         "# k            break (no-op when idle; aborts a running 'a')\n"
         "# v            report firmware version and current settings\n"
         "# Responses are S for success, E for error, and # is a comment.\n"
@@ -277,24 +355,25 @@ static void banner()
 static void report_settings()
 {
     printf("# telinkdebugger tlsr8251-support\n");
+    printf("# pins: SWS=GP%d PWR=GP%d (low-side GND FET) DBG=GP%d\n",
+        SWS_PIN, PWR_PIN, DBG_PIN);
     printf("# addr_width=%d tx_clock_hz=%.0f rx_timeout_us=%u\n",
         g_addr_width, g_tx_clock_hz, (unsigned)g_rx_timeout_us);
+    printf("# pwr_on_level=%d pwr_off_ms=%u pwr_on_settle_ms=%u\n",
+        g_pwr_on_level, (unsigned)g_pwr_off_ms, (unsigned)g_pwr_on_settle_ms);
 }
 
 static void init_cmd()
 {
     printf("# init\n");
 
-    /* Reset pulse, then a short settle before halting. The stock code slept
-     * 20 ms after releasing reset; we use a few ms, enough for an ordinary
-     * unlocked chip to come out of reset cleanly (so normal connects aren't
-     * flaky) but far shorter than before. The tight zero-latency
-     * reset-release race against a PROTECTED image lives in the 'a'
-     * (activate) command, not here. */
-    gpio_put(RST_PIN, false);
-    sleep_ms(10);
-    gpio_put(RST_PIN, true);
-    sleep_ms(5);
+    /* Power-cycle (this lock has no RST pin), then a short settle before
+     * halting. Off for g_pwr_off_ms so the shunt cap collapses, on, then a
+     * few ms for an ordinary unlocked chip to come out of reset cleanly (so
+     * normal connects aren't flaky). The tight zero-latency power-on race
+     * against a PROTECTED image lives in the 'a' (activate) command. */
+    power_cycle();
+    sleep_ms(g_pwr_on_settle_ms);
 
     g_rx_timed_out = false;
     halt_target();
@@ -352,13 +431,14 @@ int main(void)
     usb_bridge_init();
     stdio_queue_init();
 
-    gpio_init(RST_PIN);
-    gpio_set_dir(RST_PIN, true);
-    gpio_put(RST_PIN, false);
+    gpio_init(PWR_PIN);
+    gpio_set_dir(PWR_PIN, true);
+    gpio_set_pulls(PWR_PIN, false, false);
 
-    gpio_set_pulls(RST_PIN, false, false);
-    gpio_set_pulls(SWS_PIN, true, false);
-    gpio_set_pulls(DBG_PIN, false, false);
+    /* Boot with the chip powered off (held "in reset"), matching the stock
+     * boot-with-RST-asserted behaviour. power_set(false) also tri-states SWS
+     * so we don't back-power the dead rail. init/activate powers it on. */
+    power_set(false);
 
     sws_tx_program_offset = pio_add_program(pio0, &sws_tx_program);
     set_tx_clock(10.0e6);
@@ -379,9 +459,11 @@ int main(void)
 
             case 'r':
             {
+                /* Power rail instead of a RST pin: r0 = power off (chip in
+                 * reset), r1 = power on. SWS is tri-stated while off. */
                 int i = getchar() == '1';
-                printf("# reset <- %d\n", i);
-                gpio_put(RST_PIN, i);
+                printf("# power <- %d\n", i);
+                power_set(i != 0);
                 if (i == 0)
                     is_connected = false;
                 printf("S\n");
@@ -390,10 +472,8 @@ int main(void)
 
             case 'g':
             {
-                gpio_put(RST_PIN, 0);
-                sleep_us(100);
-                gpio_put(RST_PIN, 1);
-                sleep_us(100);
+                /* Quick power-cycle (full dwell, so the cap really drops). */
+                power_cycle();
                 break;
             }
 
@@ -502,17 +582,23 @@ int main(void)
 
             case 'a':
             {
-                /* P0#4: the unlock race. Release reset and IMMEDIATELY stream
-                 * the CPU-stop frame (0x602 = 0x05) in a tight loop, with no
+                /* P0#4: the unlock race, powered edition. Power-cycle the
+                 * chip and, the INSTANT the rail is restored, stream the
+                 * CPU-stop frame (0x602 = 0x05) in a tight loop with no
                  * sleeps, to halt the core before a protected image can
-                 * disable SWS (pvvx TlsrTools activate/bombard). Reset should
-                 * already be held low by a prior 'r0'. Count is host-supplied.
-                 * Send 'k' on the control port to abort early. */
+                 * disable SWS (pvvx TlsrTools activate/bombard). Self-
+                 * contained: it does its own power off + dwell + on, so it
+                 * doesn't depend on a prior 'r0'. With a shunt cap the rail
+                 * ramps slower than a RST release, so early bombard frames
+                 * land before the core is alive (harmless, they just time
+                 * out) -- keep the count high. Send 'k' to abort early. */
                 uint16_t count = read_hex_word();
-                printf("# activate: release RST, bombard CPU-stop x%u\n",
+                printf("# activate: power-cycle, bombard CPU-stop x%u\n",
                     (unsigned)count);
 
-                gpio_put(RST_PIN, true);
+                power_set(false);
+                sleep_ms(g_pwr_off_ms);
+                power_set(true);
                 uint32_t done = 0;
                 for (uint32_t i = 0; i < count; i++)
                 {
@@ -543,10 +629,70 @@ int main(void)
                 break;
             }
 
+            case 'q':
+            {
+                /* READ-PROBE race (diagnostic): power-cycle, then from the
+                 * instant power returns, bombard SoC-id READS with zero
+                 * latency. A read forces the slave to drive the line, so if
+                 * SWS is alive at ANY point in the boot window, at least one
+                 * read comes back sane. Reports the first sane read and its
+                 * iteration, plus how many reads returned ffff / 0000 / other.
+                 * This answers "is SWS ever alive" independent of the halt. */
+                uint16_t count = read_hex_word();
+                printf("# read-probe: power-cycle, bombard socid reads x%u\n",
+                    (unsigned)count);
+
+                power_set(false);
+                sleep_ms(g_pwr_off_ms);
+                power_set(true);
+
+                uint32_t n_ffff = 0, n_0000 = 0, n_other = 0, first_i = 0;
+                uint16_t first_sane = 0;
+                bool hit = false;
+                for (uint32_t i = 0; i < count; i++)
+                {
+                    char bc;
+                    if (queue_try_remove(&rd_queue, &bc) && bc == 'k')
+                        break;
+                    g_rx_timed_out = false;
+                    uint16_t v = read_single_debug_word(reg_soc_id);
+                    if (g_rx_timed_out || v == 0xffff) n_ffff++;
+                    else if (v == 0x0000) n_0000++;
+                    else { n_other++; if (!hit) { hit = true; first_sane = v; first_i = i; } }
+                }
+                printf("# read-probe done: ffff=%u 0000=%u other=%u\n",
+                    (unsigned)n_ffff, (unsigned)n_0000, (unsigned)n_other);
+                if (hit)
+                    printf("# FIRST SANE read @iter %u = %04x\nS\n",
+                        (unsigned)first_i, first_sane);
+                else
+                    printf("# no sane read: SWS silent the whole window\nE\n");
+                break;
+            }
+
             case 'k':
             {
                 /* Break: a no-op when idle; consumed inside 'a' to abort it. */
                 printf("# break\nS\n");
+                break;
+            }
+
+            case 'D':
+            {
+                /* Set the power-off dwell (cap discharge time), ms, hex. */
+                g_pwr_off_ms = read_hex_word();
+                printf("# pwr_off_ms = %u\nS\n", (unsigned)g_pwr_off_ms);
+                break;
+            }
+
+            case 'p':
+            {
+                /* Set the GPIO level that POWERS the chip (p0 / p1). Flip if
+                 * the transistor is wired inverted from the low-side NMOS
+                 * default. Re-applies the current state at the new polarity. */
+                g_pwr_on_level = (getchar() == '1');
+                power_set(true);
+                printf("# pwr_on_level = %d\nS\n", g_pwr_on_level);
                 break;
             }
 
